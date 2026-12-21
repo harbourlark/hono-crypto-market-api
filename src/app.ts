@@ -14,7 +14,7 @@ import {
   fetchExchangeTicker,
   fetchHyperliquidFunding,
   fetchMultiExchangeTickers,
-  normaliseBaseAsset,
+  tryNormaliseBaseAsset,
 } from "./orderbook.js";
 import { fetchExchangeCandles } from "./candles.js";
 import {
@@ -25,6 +25,8 @@ import {
   type ExchangeId,
   type MarketApiOptions,
 } from "./types.js";
+
+const VALID_QUOTE = /^[A-Z0-9]{2,12}$/;
 
 const silentWsLogger: DefaultLogger = {
   trace: () => {},
@@ -39,6 +41,20 @@ function formatError(err: unknown): string {
   return String(err);
 }
 
+function parseBaseQuery(raw: string | undefined, paramName: string): { ok: true; value: string } | { ok: false; error: string } {
+  if (raw === undefined) {
+    return { ok: true, value: "BTC" };
+  }
+  const normalised = tryNormaliseBaseAsset(raw);
+  if (!normalised) {
+    return {
+      ok: false,
+      error: `Query parameter '${paramName}' must be an alphanumeric asset symbol (for example BTC, ETH, SOL).`,
+    };
+  }
+  return { ok: true, value: normalised };
+}
+
 const positiveIntSchema = z.coerce.number().int().positive();
 
 export function createCryptoMarketApp(options: MarketApiOptions = {}) {
@@ -50,6 +66,10 @@ export function createCryptoMarketApp(options: MarketApiOptions = {}) {
     base.use("*", logger());
   }
 
+  base.notFound((c) => {
+    return c.json({ ok: false, error: `Route not found: ${c.req.method} ${c.req.path}` }, 404);
+  });
+
   base.onError((err, c) => {
     return c.json({ ok: false, error: formatError(err) }, 500);
   });
@@ -58,6 +78,7 @@ export function createCryptoMarketApp(options: MarketApiOptions = {}) {
     .get("/", (c) => {
       return c.json({
         name: "hono-crypto-market-api",
+        version: "0.1.1",
         exchanges: ALL_EXCHANGES,
         testnet,
         routes: [
@@ -87,62 +108,84 @@ export function createCryptoMarketApp(options: MarketApiOptions = {}) {
       });
     })
     .get("/api/ticker", async (c) => {
-      const rawExchange = (c.req.query("exchange") ?? "hyperliquid").toLowerCase();
+      const rawExchange = (c.req.query("exchange") ?? "hyperliquid").trim().toLowerCase();
       if (!isExchangeId(rawExchange)) {
         return c.json(
           { error: `Unsupported exchange "${rawExchange}". Allowed: ${ALL_EXCHANGES.join(", ")}` },
           400,
         );
       }
-      const symbol = normaliseBaseAsset(c.req.query("base") ?? c.req.query("symbol"));
-      const ticker = await fetchExchangeTicker(rawExchange, symbol, testnet);
+      const rawBase = c.req.query("base") ?? c.req.query("symbol");
+      const baseParsed = parseBaseQuery(rawBase, c.req.query("base") !== undefined ? "base" : "symbol");
+      if (!baseParsed.ok) {
+        return c.json({ error: baseParsed.error }, 400);
+      }
+      const ticker = await fetchExchangeTicker(rawExchange, baseParsed.value, testnet);
       return c.json(ticker);
     })
     .get("/api/tickers", async (c) => {
-      const symbol = normaliseBaseAsset(c.req.query("base") ?? c.req.query("symbol"));
+      const rawBase = c.req.query("base") ?? c.req.query("symbol");
+      const baseParsed = parseBaseQuery(rawBase, c.req.query("base") !== undefined ? "base" : "symbol");
+      if (!baseParsed.ok) {
+        return c.json({ error: baseParsed.error }, 400);
+      }
+
       const rawList = c.req.query("exchanges");
       let exchanges: ExchangeId[] = [...ALL_EXCHANGES];
 
-      if (rawList && rawList.trim().toLowerCase() !== "all") {
-        const picked = rawList
+      if (rawList !== undefined && rawList.trim().toLowerCase() !== "all") {
+        const parts = rawList
           .split(",")
           .map((item) => item.trim().toLowerCase())
-          .filter(isExchangeId);
-        if (picked.length === 0) {
+          .filter(Boolean);
+        if (parts.length === 0) {
           return c.json(
             { error: `No valid exchanges provided. Allowed: ${ALL_EXCHANGES.join(", ")}` },
             400,
           );
         }
-        exchanges = picked;
+        const invalid = parts.filter((item) => !isExchangeId(item));
+        if (invalid.length > 0) {
+          return c.json(
+            {
+              error: `Unsupported exchange(s): ${invalid.join(", ")}. Allowed: ${ALL_EXCHANGES.join(", ")}`,
+            },
+            400,
+          );
+        }
+        exchanges = Array.from(new Set(parts as ExchangeId[]));
       }
 
-      const summary = await fetchMultiExchangeTickers(symbol, exchanges, testnet);
+      const summary = await fetchMultiExchangeTickers(baseParsed.value, exchanges, testnet);
       return c.json(summary);
     })
     .get("/api/orderbook", async (c) => {
-      const rawExchange = (c.req.query("exchange") ?? "hyperliquid").toLowerCase();
+      const rawExchange = (c.req.query("exchange") ?? "hyperliquid").trim().toLowerCase();
       if (!isExchangeId(rawExchange)) {
         return c.json(
           { error: `Unsupported exchange "${rawExchange}". Allowed: ${ALL_EXCHANGES.join(", ")}` },
           400,
         );
       }
-      const symbol = normaliseBaseAsset(c.req.query("base") ?? c.req.query("symbol"));
+      const rawBase = c.req.query("base") ?? c.req.query("symbol");
+      const baseParsed = parseBaseQuery(rawBase, c.req.query("base") !== undefined ? "base" : "symbol");
+      if (!baseParsed.ok) {
+        return c.json({ error: baseParsed.error }, 400);
+      }
       const depthParsed = positiveIntSchema.safeParse(c.req.query("depth") ?? 20);
       if (!depthParsed.success) {
         return c.json({ error: "Query parameter 'depth' must be a positive integer." }, 400);
       }
       const book = await fetchExchangeOrderBook(
         rawExchange,
-        symbol,
+        baseParsed.value,
         Math.min(depthParsed.data, 100),
         testnet,
       );
       return c.json(book);
     })
     .get("/api/candles", async (c) => {
-      const rawExchange = (c.req.query("exchange") ?? "hyperliquid").toLowerCase();
+      const rawExchange = (c.req.query("exchange") ?? "hyperliquid").trim().toLowerCase();
       if (!isExchangeId(rawExchange)) {
         return c.json(
           { error: `Unsupported exchange "${rawExchange}". Allowed: ${ALL_EXCHANGES.join(", ")}` },
@@ -162,11 +205,22 @@ export function createCryptoMarketApp(options: MarketApiOptions = {}) {
       if (!limitParsed.success) {
         return c.json({ error: "Query parameter 'limit' must be a positive integer." }, 400);
       }
-      const symbol = normaliseBaseAsset(c.req.query("base") ?? c.req.query("symbol"));
-      const quote = (c.req.query("quote") ?? "USDT").trim().toUpperCase();
+      const rawBase = c.req.query("base") ?? c.req.query("symbol");
+      const baseParsed = parseBaseQuery(rawBase, c.req.query("base") !== undefined ? "base" : "symbol");
+      if (!baseParsed.ok) {
+        return c.json({ error: baseParsed.error }, 400);
+      }
+      const rawQuote = c.req.query("quote");
+      const quote = (rawQuote ?? "USDT").trim().toUpperCase();
+      if (!VALID_QUOTE.test(quote)) {
+        return c.json(
+          { error: "Query parameter 'quote' must be an alphanumeric quote currency (for example USDT or USD)." },
+          400,
+        );
+      }
       const candles = await fetchExchangeCandles({
         exchange: rawExchange,
-        symbol,
+        symbol: baseParsed.value,
         quote,
         interval: rawInterval,
         limit: Math.min(limitParsed.data, 500),
@@ -174,7 +228,7 @@ export function createCryptoMarketApp(options: MarketApiOptions = {}) {
       });
       return c.json({
         exchange: rawExchange,
-        symbol,
+        symbol: baseParsed.value,
         interval: rawInterval,
         count: candles.length,
         candles,
@@ -182,12 +236,28 @@ export function createCryptoMarketApp(options: MarketApiOptions = {}) {
     })
     .get("/api/hyperliquid/funding", async (c) => {
       const rawCoins = c.req.query("coins");
-      const coins = rawCoins
-        ? rawCoins
-            .split(",")
-            .map((s) => s.trim())
-            .filter(Boolean)
-        : undefined;
+      let coins: string[] | undefined;
+      if (rawCoins !== undefined) {
+        const parts = rawCoins
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+        if (parts.length === 0) {
+          return c.json(
+            { error: "Query parameter 'coins' must list at least one valid coin symbol." },
+            400,
+          );
+        }
+        const normalised: string[] = [];
+        for (const item of parts) {
+          const parsed = tryNormaliseBaseAsset(item);
+          if (!parsed) {
+            return c.json({ error: `Invalid coin symbol "${item}" in query parameter 'coins'.` }, 400);
+          }
+          normalised.push(parsed);
+        }
+        coins = Array.from(new Set(normalised));
+      }
       const limitParsed = positiveIntSchema.safeParse(c.req.query("limit") ?? 15);
       if (!limitParsed.success) {
         return c.json({ error: "Query parameter 'limit' must be a positive integer." }, 400);
@@ -205,7 +275,12 @@ export function createCryptoMarketApp(options: MarketApiOptions = {}) {
       });
     })
     .get("/api/hyperliquid/stream", (c) => {
-      const coin = normaliseBaseAsset(c.req.query("coin") ?? c.req.query("symbol"));
+      const rawCoin = c.req.query("coin") ?? c.req.query("symbol");
+      const coinParsed = parseBaseQuery(rawCoin, c.req.query("coin") !== undefined ? "coin" : "symbol");
+      if (!coinParsed.ok) {
+        return c.json({ error: coinParsed.error }, 400);
+      }
+      const coin = coinParsed.value;
 
       return streamSSE(c, async (stream) => {
         let closed = false;
@@ -226,6 +301,12 @@ export function createCryptoMarketApp(options: MarketApiOptions = {}) {
           silentWsLogger,
         );
 
+        const closeOnce = () => {
+          if (closed) return;
+          closed = true;
+          wsClient.closeAll();
+        };
+
         const queueWrite = (event: string, payload: unknown) => {
           if (closed) return;
           void stream
@@ -235,7 +316,7 @@ export function createCryptoMarketApp(options: MarketApiOptions = {}) {
               data: JSON.stringify(payload),
             })
             .catch(() => {
-              closed = true;
+              closeOnce();
             });
         };
 
@@ -276,10 +357,7 @@ export function createCryptoMarketApp(options: MarketApiOptions = {}) {
           queueWrite("error", { message: formatError(err) });
         });
 
-        stream.onAbort(() => {
-          closed = true;
-          wsClient.closeAll();
-        });
+        stream.onAbort(closeOnce);
 
         try {
           await wsClient.subscribe([
@@ -300,8 +378,7 @@ export function createCryptoMarketApp(options: MarketApiOptions = {}) {
         } catch (err) {
           queueWrite("error", { message: formatError(err) });
         } finally {
-          closed = true;
-          wsClient.closeAll();
+          closeOnce();
         }
       });
     });

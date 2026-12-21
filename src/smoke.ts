@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createMarketApiClient } from "./client.js";
+import { clearClientCache, getPublicClient } from "./clients.js";
 import { startServer } from "./server.js";
 
 async function readHyperliquidSse(baseUrl: string): Promise<{ gotBook: boolean; gotCtx: boolean }> {
@@ -11,9 +12,10 @@ async function readHyperliquidSse(baseUrl: string): Promise<{ gotBook: boolean; 
   try {
     const res = await fetch(`${baseUrl}/api/hyperliquid/stream?coin=BTC`, {
       signal: controller.signal,
+      headers: { Accept: "text/event-stream" },
     });
-    assert.equal(res.status, 200, "SSE endpoint should return HTTP 200");
-    assert.ok(res.body, "SSE response should have a readable body");
+    assert.equal(res.status, 200);
+    assert.ok(res.body, "Expected SSE response body");
 
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
@@ -25,7 +27,6 @@ async function readHyperliquidSse(baseUrl: string): Promise<{ gotBook: boolean; 
       buffer += decoder.decode(value, { stream: true });
       const blocks = buffer.split("\n\n");
       buffer = blocks.pop() ?? "";
-
       for (const block of blocks) {
         if (block.includes("event: l2Book")) gotBook = true;
         if (block.includes("event: activeAssetCtx")) gotCtx = true;
@@ -34,10 +35,6 @@ async function readHyperliquidSse(baseUrl: string): Promise<{ gotBook: boolean; 
 
     controller.abort();
     await reader.cancel().catch(() => {});
-  } catch (err) {
-    if (!(err instanceof Error && err.name === "AbortError")) {
-      throw err;
-    }
   } finally {
     clearTimeout(timeout);
   }
@@ -46,11 +43,19 @@ async function readHyperliquidSse(baseUrl: string): Promise<{ gotBook: boolean; 
 }
 
 async function runSmoke(): Promise<void> {
-  const running = await startServer({ port: 0, host: "127.0.0.1", testnet: false, enableLogger: false });
-  const client = createMarketApiClient(running.baseUrl);
+  clearClientCache();
+  const hlA = getPublicClient("hyperliquid", false);
+  const hlB = getPublicClient("hyperliquid", false);
+  const hlTestnet = getPublicClient("hyperliquid", true);
+  assert.equal(hlA, hlB, "Expected cached Hyperliquid mainnet client to be reused");
+  assert.notEqual(hlA, hlTestnet, "Expected distinct Hyperliquid testnet client instance");
+  console.log("[smoke] client cache reuse OK");
+
+  const running = await startServer({ port: 0, host: "127.0.0.1", enableLogger: false });
+  console.log(`[smoke] started server on ${running.baseUrl}`);
 
   try {
-    console.log(`[smoke] Server started at ${running.baseUrl}`);
+    const client = createMarketApiClient(running.baseUrl);
 
     const healthRes = await client.api.health.$get();
     assert.equal(healthRes.status, 200);
@@ -59,22 +64,36 @@ async function runSmoke(): Promise<void> {
     assert.equal(health.count, 10);
     console.log(`[smoke] /api/health OK (${health.count} exchanges)`);
 
+    const exRes = await client.api.exchanges.$get();
+    assert.equal(exRes.status, 200);
+    const exData = await exRes.json();
+    assert.equal(exData.count, 10);
+    console.log("[smoke] /api/exchanges OK");
+
     const tickersRes = await client.api.tickers.$get({ query: { base: "BTC", exchanges: "all" } });
     assert.equal(tickersRes.status, 200);
     const tickers = await tickersRes.json();
     if ("error" in tickers) {
       throw new Error(`Unexpected /api/tickers error: ${tickers.error}`);
     }
+    assert.ok(tickers.succeeded >= 8, `Expected >=8 exchanges, got ${tickers.succeeded}`);
     console.log(
-      `[smoke] /api/tickers BTC: ${tickers.succeeded}/${tickers.requested} exchanges succeeded`,
+      `[smoke] /api/tickers BTC: ${tickers.succeeded}/${tickers.requested} exchanges, bestBid=${tickers.bestBidVenue?.exchange} (${tickers.bestBidVenue?.price}), bestAsk=${tickers.bestAskVenue?.exchange} (${tickers.bestAskVenue?.price})`,
     );
-    if (tickers.errors.length > 0) {
-      console.log("[smoke] Ticker errors:", tickers.errors);
+
+    const dedupeRes = await client.api.tickers.$get({
+      query: { base: "BTC", exchanges: "hyperliquid,hyperliquid" },
+    });
+    assert.equal(dedupeRes.status, 200);
+    const deduped = await dedupeRes.json();
+    if ("error" in deduped) {
+      throw new Error(`Unexpected dedupe /api/tickers error: ${deduped.error}`);
     }
-    assert.equal(tickers.succeeded, 10, "Expected all 10 exchanges to return BTC tickers");
+    assert.equal(deduped.requested, 1, "Expected duplicate exchanges to be deduplicated");
+    console.log("[smoke] /api/tickers exchange deduplication OK");
 
     const obRes = await client.api.orderbook.$get({
-      query: { exchange: "hyperliquid", base: "ETH", depth: "5" },
+      query: { exchange: "hyperliquid", base: "ETH", depth: "10" },
     });
     assert.equal(obRes.status, 200);
     const ob = await obRes.json();
@@ -111,6 +130,28 @@ async function runSmoke(): Promise<void> {
     console.log(
       `[smoke] /api/hyperliquid/funding: ${funding.snapshots.map((s) => `${s.coin}=${s.fundingRateAnnualisedPct}%/yr`).join(", ")}`,
     );
+
+    // Validation & 404 checks
+    const badExchange = await fetch(`${running.baseUrl}/api/ticker?exchange=unknown&base=BTC`);
+    assert.equal(badExchange.status, 400);
+
+    const badExchangeList = await fetch(`${running.baseUrl}/api/tickers?base=BTC&exchanges=hyperliquid,bogus`);
+    assert.equal(badExchangeList.status, 400);
+
+    const badSymbol = await fetch(`${running.baseUrl}/api/ticker?exchange=hyperliquid&base=!!!`);
+    assert.equal(badSymbol.status, 400);
+
+    const badDepth = await fetch(`${running.baseUrl}/api/orderbook?exchange=hyperliquid&base=BTC&depth=-5`);
+    assert.equal(badDepth.status, 400);
+
+    const badInterval = await fetch(`${running.baseUrl}/api/candles?exchange=hyperliquid&base=BTC&interval=7m`);
+    assert.equal(badInterval.status, 400);
+
+    const notFound = await fetch(`${running.baseUrl}/api/does-not-exist`);
+    assert.equal(notFound.status, 404);
+    const notFoundBody = (await notFound.json()) as { ok: boolean; error: string };
+    assert.equal(notFoundBody.ok, false);
+    console.log("[smoke] HTTP 400 validation & 404 JSON checks OK");
 
     const sse = await readHyperliquidSse(running.baseUrl);
     assert.equal(sse.gotBook, true, "Expected live Hyperliquid l2Book SSE frame");

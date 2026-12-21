@@ -1,5 +1,11 @@
 export { createCryptoMarketApp, type CryptoMarketApp } from "./app.js";
 export { createMarketApiClient, type MarketApiClient } from "./client.js";
+export {
+  clearClientCache,
+  getHtxFuturesClient,
+  getPublicClient,
+  type PublicClientMap,
+} from "./clients.js";
 export { startServer, type RunningMarketServer, type ServerOptions } from "./server.js";
 export {
   EXCHANGE_METADATA,
@@ -9,6 +15,7 @@ export {
   fetchHyperliquidFunding,
   fetchMultiExchangeTickers,
   normaliseBaseAsset,
+  tryNormaliseBaseAsset,
 } from "./orderbook.js";
 export { fetchExchangeCandles } from "./candles.js";
 export {
