@@ -131,6 +131,60 @@ async function runSmoke(): Promise<void> {
       `[smoke] /api/hyperliquid/funding: ${funding.snapshots.map((s) => `${s.coin}=${s.fundingRateAnnualisedPct}%/yr`).join(", ")}`,
     );
 
+    // Live v0.2.0 analytics routes via typed Hono RPC client
+    const obAnalyticsRes = await client.api.analytics.orderbook.$get({
+      query: { exchange: "hyperliquid", base: "BTC", depth: "10", levels: "5" },
+    });
+    assert.equal(obAnalyticsRes.status, 200);
+    const obAnalytics = await obAnalyticsRes.json();
+    if ("error" in obAnalytics) {
+      throw new Error(`Unexpected /api/analytics/orderbook error: ${obAnalytics.error}`);
+    }
+    assert.ok(obAnalytics.imbalanceRatio >= -1 && obAnalytics.imbalanceRatio <= 1);
+    console.log(
+      `[smoke] /api/analytics/orderbook hyperliquid BTC: imbalance=${obAnalytics.imbalanceRatio}, spread=${obAnalytics.spreadBps} bps`,
+    );
+
+    const spreadAnalyticsRes = await client.api.analytics.spread.$get({
+      query: { base: "BTC", exchanges: "hyperliquid,kraken,coinbase" },
+    });
+    assert.equal(spreadAnalyticsRes.status, 200);
+    const spreadAnalytics = await spreadAnalyticsRes.json();
+    if ("error" in spreadAnalytics) {
+      throw new Error(`Unexpected /api/analytics/spread error: ${spreadAnalytics.error}`);
+    }
+    assert.ok(spreadAnalytics.succeeded >= 2);
+    console.log(
+      `[smoke] /api/analytics/spread BTC: medianMid=${spreadAnalytics.medianMidPrice}, dispersion=${spreadAnalytics.midDispersionBps} bps`,
+    );
+
+    const candleAnalyticsRes = await client.api.analytics.candles.$get({
+      query: { exchange: "hyperliquid", base: "BTC", interval: "1h", limit: "10" },
+    });
+    assert.equal(candleAnalyticsRes.status, 200);
+    const candleAnalytics = await candleAnalyticsRes.json();
+    if ("error" in candleAnalytics) {
+      throw new Error(`Unexpected /api/analytics/candles error: ${candleAnalytics.error}`);
+    }
+    assert.ok(candleAnalytics.count >= 5);
+    console.log(
+      `[smoke] /api/analytics/candles hyperliquid BTC 1h: return=${candleAnalytics.periodReturnPct}%, vwap=${candleAnalytics.vwap}`,
+    );
+
+    const fundingAnalyticsRes = await client.api.analytics.hyperliquid.funding.$get({
+      query: { coins: "BTC,ETH,SOL,ARB", topN: "2" },
+    });
+    assert.equal(fundingAnalyticsRes.status, 200);
+    const fundingAnalytics = await fundingAnalyticsRes.json();
+    if ("error" in fundingAnalytics) {
+      throw new Error(`Unexpected /api/analytics/hyperliquid/funding error: ${fundingAnalytics.error}`);
+    }
+    assert.equal(fundingAnalytics.count, 4);
+    assert.equal(fundingAnalytics.highestPositive.length, 2);
+    console.log(
+      `[smoke] /api/analytics/hyperliquid/funding: median=${fundingAnalytics.medianAnnualisedPct}%/yr, top=${fundingAnalytics.highestPositive[0]?.coin}`,
+    );
+
     // Validation & 404 checks
     const badExchange = await fetch(`${running.baseUrl}/api/ticker?exchange=unknown&base=BTC`);
     assert.equal(badExchange.status, 400);

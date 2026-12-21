@@ -18,6 +18,12 @@ import {
 } from "./orderbook.js";
 import { fetchExchangeCandles } from "./candles.js";
 import {
+  computeOrderBookImbalance,
+  rankHyperliquidFundingExtremes,
+  summariseCandles,
+  summariseCrossExchangeSpread,
+} from "./analytics.js";
+import {
   ALL_EXCHANGES,
   CANDLE_INTERVALS,
   isCandleInterval,
@@ -78,7 +84,7 @@ export function createCryptoMarketApp(options: MarketApiOptions = {}) {
     .get("/", (c) => {
       return c.json({
         name: "hono-crypto-market-api",
-        version: "0.1.1",
+        version: "0.2.0",
         exchanges: ALL_EXCHANGES,
         testnet,
         routes: [
@@ -90,6 +96,10 @@ export function createCryptoMarketApp(options: MarketApiOptions = {}) {
           "GET /api/candles?exchange=hyperliquid&base=BTC&interval=1h&limit=24",
           "GET /api/hyperliquid/funding?coins=BTC,ETH,SOL",
           "GET /api/hyperliquid/stream?coin=BTC",
+          "GET /api/analytics/orderbook?exchange=hyperliquid&base=BTC&depth=20&levels=10",
+          "GET /api/analytics/spread?base=BTC&exchanges=all",
+          "GET /api/analytics/candles?exchange=hyperliquid&base=BTC&interval=1h&limit=24",
+          "GET /api/analytics/hyperliquid/funding?coins=BTC,ETH,SOL&limit=25&topN=5",
         ],
       });
     })
@@ -272,6 +282,152 @@ export function createCryptoMarketApp(options: MarketApiOptions = {}) {
         testnet,
         count: snapshots.length,
         snapshots,
+      });
+    })
+    .get("/api/analytics/orderbook", async (c) => {
+      const rawExchange = (c.req.query("exchange") ?? "hyperliquid").trim().toLowerCase();
+      if (!isExchangeId(rawExchange)) {
+        return c.json(
+          { error: `Unsupported exchange "${rawExchange}". Allowed: ${ALL_EXCHANGES.join(", ")}` },
+          400,
+        );
+      }
+      const rawBase = c.req.query("base") ?? c.req.query("symbol");
+      const baseParsed = parseBaseQuery(rawBase, c.req.query("base") !== undefined ? "base" : "symbol");
+      if (!baseParsed.ok) {
+        return c.json({ error: baseParsed.error }, 400);
+      }
+      const depthParsed = positiveIntSchema.safeParse(c.req.query("depth") ?? 20);
+      if (!depthParsed.success) {
+        return c.json({ error: "Query parameter 'depth' must be a positive integer." }, 400);
+      }
+      const levelsParsed = positiveIntSchema.safeParse(c.req.query("levels") ?? 10);
+      if (!levelsParsed.success) {
+        return c.json({ error: "Query parameter 'levels' must be a positive integer." }, 400);
+      }
+      const depth = Math.min(depthParsed.data, 100);
+      const book = await fetchExchangeOrderBook(rawExchange, baseParsed.value, depth, testnet);
+      const analytics = computeOrderBookImbalance(book, Math.min(levelsParsed.data, depth));
+      return c.json(analytics);
+    })
+    .get("/api/analytics/spread", async (c) => {
+      const rawBase = c.req.query("base") ?? c.req.query("symbol");
+      const baseParsed = parseBaseQuery(rawBase, c.req.query("base") !== undefined ? "base" : "symbol");
+      if (!baseParsed.ok) {
+        return c.json({ error: baseParsed.error }, 400);
+      }
+      const rawList = c.req.query("exchanges");
+      let exchanges: ExchangeId[] = [...ALL_EXCHANGES];
+      if (rawList !== undefined && rawList.trim().toLowerCase() !== "all") {
+        const parts = rawList
+          .split(",")
+          .map((item) => item.trim().toLowerCase())
+          .filter(Boolean);
+        if (parts.length === 0) {
+          return c.json(
+            { error: `No valid exchanges provided. Allowed: ${ALL_EXCHANGES.join(", ")}` },
+            400,
+          );
+        }
+        const invalid = parts.filter((item) => !isExchangeId(item));
+        if (invalid.length > 0) {
+          return c.json(
+            {
+              error: `Unsupported exchange(s): ${invalid.join(", ")}. Allowed: ${ALL_EXCHANGES.join(", ")}`,
+            },
+            400,
+          );
+        }
+        exchanges = Array.from(new Set(parts as ExchangeId[]));
+      }
+      const summary = await fetchMultiExchangeTickers(baseParsed.value, exchanges, testnet);
+      return c.json(summariseCrossExchangeSpread(summary));
+    })
+    .get("/api/analytics/candles", async (c) => {
+      const rawExchange = (c.req.query("exchange") ?? "hyperliquid").trim().toLowerCase();
+      if (!isExchangeId(rawExchange)) {
+        return c.json(
+          { error: `Unsupported exchange "${rawExchange}". Allowed: ${ALL_EXCHANGES.join(", ")}` },
+          400,
+        );
+      }
+      const rawInterval = c.req.query("interval") ?? "1h";
+      if (!isCandleInterval(rawInterval)) {
+        return c.json(
+          {
+            error: `Unsupported interval "${rawInterval}". Allowed: ${CANDLE_INTERVALS.join(", ")}`,
+          },
+          400,
+        );
+      }
+      const limitParsed = positiveIntSchema.safeParse(c.req.query("limit") ?? 24);
+      if (!limitParsed.success) {
+        return c.json({ error: "Query parameter 'limit' must be a positive integer." }, 400);
+      }
+      const rawBase = c.req.query("base") ?? c.req.query("symbol");
+      const baseParsed = parseBaseQuery(rawBase, c.req.query("base") !== undefined ? "base" : "symbol");
+      if (!baseParsed.ok) {
+        return c.json({ error: baseParsed.error }, 400);
+      }
+      const rawQuote = c.req.query("quote");
+      const quote = (rawQuote ?? "USDT").trim().toUpperCase();
+      if (!VALID_QUOTE.test(quote)) {
+        return c.json(
+          { error: "Query parameter 'quote' must be an alphanumeric quote currency (for example USDT or USD)." },
+          400,
+        );
+      }
+      const candles = await fetchExchangeCandles({
+        exchange: rawExchange,
+        symbol: baseParsed.value,
+        quote,
+        interval: rawInterval,
+        limit: Math.min(limitParsed.data, 500),
+        testnet,
+      });
+      return c.json(summariseCandles(candles));
+    })
+    .get("/api/analytics/hyperliquid/funding", async (c) => {
+      const rawCoins = c.req.query("coins");
+      let coins: string[] | undefined;
+      if (rawCoins !== undefined) {
+        const parts = rawCoins
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+        if (parts.length === 0) {
+          return c.json(
+            { error: "Query parameter 'coins' must list at least one valid coin symbol." },
+            400,
+          );
+        }
+        const normalised: string[] = [];
+        for (const item of parts) {
+          const parsed = tryNormaliseBaseAsset(item);
+          if (!parsed) {
+            return c.json({ error: `Invalid coin symbol "${item}" in query parameter 'coins'.` }, 400);
+          }
+          normalised.push(parsed);
+        }
+        coins = Array.from(new Set(normalised));
+      }
+      const limitParsed = positiveIntSchema.safeParse(c.req.query("limit") ?? 25);
+      if (!limitParsed.success) {
+        return c.json({ error: "Query parameter 'limit' must be a positive integer." }, 400);
+      }
+      const topNParsed = positiveIntSchema.safeParse(c.req.query("topN") ?? 5);
+      if (!topNParsed.success) {
+        return c.json({ error: "Query parameter 'topN' must be a positive integer." }, 400);
+      }
+      const snapshots = await fetchHyperliquidFunding(
+        coins,
+        Math.min(limitParsed.data, 100),
+        testnet,
+      );
+      return c.json({
+        exchange: "hyperliquid",
+        testnet,
+        ...rankHyperliquidFundingExtremes(snapshots, Math.min(topNParsed.data, 50)),
       });
     })
     .get("/api/hyperliquid/stream", (c) => {

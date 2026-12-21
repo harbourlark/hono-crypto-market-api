@@ -2,7 +2,20 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.2.0] - 2026-12-22
+
+### Added
+- Pure zero-network market analytics module (`src/analytics.ts`, exported from root and `hono-crypto-market-api/analytics` subpath): `computeOrderBookImbalance`, `summariseCrossExchangeSpread`, `summariseCandles`, and `rankHyperliquidFundingExtremes`.
+- Four new typed Hono v4 analytics routes (also typed on `hc<CryptoMarketApp>`):
+  - `GET /api/analytics/orderbook`
+  - `GET /api/analytics/spread`
+  - `GET /api/analytics/candles`
+  - `GET /api/analytics/hyperliquid/funding`
+- Deterministic zero-network `node:test` unit test suite (`test/analytics.test.mjs`) wired into `npm test`, `prepublishOnly`, and GitHub Actions CI across Node 20 and 22.
+- Live mainnet RPC checks for all four `/api/analytics/*` endpoints in `npm run smoke`.
+
 ## [0.1.1] - 2026-12-21
+
 
 ### Added
 - Lazy per-exchange public Siebly REST client cache (`src/clients.ts`: `getPublicClient`, `getHtxFuturesClient`, `clearClientCache`) with separate Hyperliquid mainnet and testnet instances.

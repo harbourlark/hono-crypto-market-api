@@ -19,6 +19,16 @@ export {
 } from "./orderbook.js";
 export { fetchExchangeCandles } from "./candles.js";
 export {
+  computeOrderBookImbalance,
+  rankHyperliquidFundingExtremes,
+  summariseCandles,
+  summariseCrossExchangeSpread,
+  type CandleSummaryReport,
+  type CrossExchangeSpreadReport,
+  type HyperliquidFundingExtremesReport,
+  type OrderBookImbalanceReport,
+} from "./analytics.js";
+export {
   ALL_EXCHANGES,
   CANDLE_INTERVALS,
   isCandleInterval,

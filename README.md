@@ -32,6 +32,7 @@ No API keys are required for market data. Every exchange request goes through it
 - **Lazy per-exchange client caching**: `getPublicClient()` and `getHtxFuturesClient()` reuse SDK instances across requests (with separate mainnet and testnet Hyperliquid instances).
 - **Live Hyperliquid SSE bridge**: `GET /api/hyperliquid/stream?coin=BTC` subscribes to Hyperliquid `l2Book` and `activeAssetCtx` over WebSockets using `@siebly/hyperliquid-api` and streams Server-Sent Events with idempotent cleanup on disconnect.
 - **Cross-exchange ticker aggregation**: `GET /api/tickers?base=BTC&exchanges=all` fans out in parallel, deduplicates exchanges, and computes best bid venue, best ask venue, and cross-venue spread in basis points.
+- **Built-in market analytics**: pure zero-network helpers (`hono-crypto-market-api/analytics`) and four typed `/api/analytics/*` routes for order book imbalance, cross-exchange dispersion, candle VWAP/returns, and Hyperliquid funding extremes.
 - **Strict query validation**: unknown exchanges, blank/malformed symbols, invalid candle intervals, and out-of-range numeric parameters return structured HTTP 400 JSON; unknown routes return HTTP 404 JSON.
 
 ## Quick start
@@ -78,6 +79,10 @@ hono-crypto-market-api --port 3088 --host 127.0.0.1
 | `GET /api/candles` | `exchange`, `base` or `symbol`, `quote` (default `USDT`), `interval` (`1m|5m|15m|1h|4h|1d`), `limit` (1-500, default 24) | Normalised OHLCV candlesticks sorted ascending by timestamp |
 | `GET /api/hyperliquid/funding` | `coins` (optional comma-separated list), `limit` (1-100, default 15) | Hyperliquid perpetual funding rates, annualised %, open interest, and 24h notional volume |
 | `GET /api/hyperliquid/stream` | `coin` or `symbol` (default `BTC`) | Live SSE stream of `ready`, `l2Book`, `activeAssetCtx`, `ping`, and `error` events |
+| `GET /api/analytics/orderbook` | `exchange`, `base` or `symbol`, `depth` (1-100), `levels` (default 10) | Bid/ask volume, notional depth, and order book imbalance ratios |
+| `GET /api/analytics/spread` | `base` or `symbol`, `exchanges` (`all` or comma-separated list) | Cross-exchange median mid price, dispersion (bps), and tightest/widest venues |
+| `GET /api/analytics/candles` | `exchange`, `base` or `symbol`, `quote`, `interval`, `limit` | Period return %, total volume, VWAP, and average bar range (bps) |
+| `GET /api/analytics/hyperliquid/funding` | `coins` (optional), `limit` (1-100), `topN` (1-50, default 5) | Ranked highest-positive, most-negative, and top-open-interest Hyperliquid perpetual funding markets |
 
 ### Example curl commands
 
@@ -110,6 +115,25 @@ const res = await client.api.tickers.$get({
 });
 const summary = await res.json();
 console.log(summary);
+```
+
+## Pure analytics subpath
+
+Import the zero-network analytics helpers directly from `hono-crypto-market-api/analytics`:
+
+```ts
+import {
+  computeOrderBookImbalance,
+  rankHyperliquidFundingExtremes,
+  summariseCandles,
+  summariseCrossExchangeSpread,
+} from "hono-crypto-market-api/analytics";
+```
+
+Run the deterministic unit test suite (zero network calls) with:
+
+```bash
+npm test
 ```
 
 ## Programmatic library usage
