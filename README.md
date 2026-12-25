@@ -1,5 +1,6 @@
 # hono-crypto-market-api
 
+[![npm version](https://img.shields.io/npm/v/hono-crypto-market-api.svg)](https://www.npmjs.com/package/hono-crypto-market-api)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.8-blue.svg)](https://www.typescriptlang.org/)
 [![Hono](https://img.shields.io/badge/Hono-v4-E36002.svg)](https://hono.dev/)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D20-339933.svg)](https://nodejs.org/)
